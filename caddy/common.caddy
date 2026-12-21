@@ -1,0 +1,93 @@
+# caddy/common.caddy
+# -----------------------------------------------------------------------------
+# Blocs communs aux deux modes (importés par Caddyfile.dev et Caddyfile.prod).
+# Ce fichier ne contient AUCUN secret et ne touche pas aux certificats : seul
+# le « bloc de site » (Caddyfile.dev / Caddyfile.prod) décide d'où vient le
+# certificat. Ici : en-têtes, routage, WebSocket, fichiers statiques.
+#
+# Variables d'environnement lues (valeurs par défaut pour Docker Compose) :
+#   UPSTREAMS  instances de l'API Express, séparées par des espaces
+#              (défaut « server:4040 server_2:4040 », noms de services compose)
+#   SITE_ROOT  dossier du client compilé    (défaut /srv, copié dans l'image)
+# -----------------------------------------------------------------------------
+
+# En-têtes de sécurité (nginx les envoyait déjà ; HSTS est réservé à la production,
+# voir Caddyfile.prod : sur « localhost » il resterait mémorisé par le navigateur
+# et casserait tout autre site de développement en http://localhost).
+(security_headers) {
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		# « ? » : n'ajoute la CSP que si l'application n'en a pas déjà envoyé une (helmet,
+		# sur les réponses de l'API). La CSP complète du client est dans index.html (build).
+		?Content-Security-Policy "frame-ancestors 'none'"
+		-Server
+	}
+}
+
+# --- Répartition entre les instances du serveur --------------------------------
+# L'état (présence, relais des handshakes, compteurs) est dans Redis : N'IMPORTE
+# QUELLE instance peut servir N'IMPORTE QUELLE requête ou socket, aucune « session
+# collante » n'est nécessaire.
+#   - contrôle de santé ACTIF : GET /health toutes les 5 s (renvoie 503 si la base ou
+#     Redis est injoignable) ; une instance arrêtée ou malade sort du pool, y compris
+#     une instance jamais démarrée (UNIQUEMENT ecc_server, par exemple) ;
+#   - si l'instance choisie refuse la connexion, Caddy essaie une autre pendant 3 s ;
+#   - least_conn : les WebSocket durent longtemps, on équilibre le nombre de connexions.
+# Quand une instance s'arrête, ses WebSocket reçoivent le code 1001 : le client se
+# reconnecte et tombe sur une instance saine.
+(backend) {
+	reverse_proxy {$UPSTREAMS:server:4040 server_2:4040} {
+		lb_policy least_conn
+		lb_try_duration 3s
+		lb_try_interval 250ms
+		health_uri /health
+		health_interval 5s
+		health_timeout 2s
+		health_status 200
+	}
+}
+
+(app_routes) {
+	# Compression des réponses (JS, CSS, JSON).
+	encode zstd gzip
+
+	import security_headers
+
+	# --- WebSocket : présence, handshake, rotation, notifications « inbox ». -----
+	# Caddy gère l'Upgrade tout seul. Aucun délai de lecture n'est imposé (pas de
+	# proxy_read_timeout à régler) ; le serveur envoie un ping toutes les 10 s.
+	# Host et Origin sont transmis tels quels : le serveur contrôle l'Origin.
+	@ws path /ws /ws/*
+	handle @ws {
+		import backend
+	}
+
+	# --- API REST : mêmes préfixes qu'avant ( /auth /users /messages ). ----------
+	# /health n'est volontairement PAS exposé : il n'est joignable que depuis
+	# l'hôte (127.0.0.1:4040) et par le healthcheck Docker.
+	@api path /auth /auth/* /users /users/* /messages /messages/*
+	handle @api {
+		# 256 Ko comme avant (le serveur applique ensuite 16 Ko / 1 Ko / 128 Ko par routeur).
+		request_body {
+			max_size 256KB
+		}
+		import backend
+	}
+
+	# --- Client React compilé : fichiers hachés = cache long, index.html jamais. --
+	handle /assets/* {
+		header Cache-Control "public, max-age=31536000, immutable"
+		root * {$SITE_ROOT:/srv}
+		file_server
+	}
+
+	handle {
+		header Cache-Control "no-store"
+		root * {$SITE_ROOT:/srv}
+		try_files {path} /index.html
+		file_server
+	}
+}

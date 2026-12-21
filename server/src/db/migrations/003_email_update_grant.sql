@@ -1,0 +1,14 @@
+-- 003_email_update_grant.sql
+-- PUT /auth/email lets a logged-in user set, change or remove the recovery
+-- email. The application role could not UPDATE users.email (column-limited
+-- grant), so on an EXISTING database the route answers 500 until this runs.
+--
+-- Run it AFTER 002_visibility_and_recovery.sql (the column must exist), as the
+-- admin (the role name is the APP_DB_USER of your .env):
+--   docker exec -i ecc_db psql -U <POSTGRES_USER> -d <DB_NAME> \
+--     -v ON_ERROR_STOP=1 -v app_user=<APP_DB_USER> \
+--     < server/src/db/migrations/003_email_update_grant.sql
+-- Idempotent: running it twice changes nothing. A fresh database does not need
+-- it (db/init/02_app_role.sh and db/create_app_role.sql already include the
+-- grant); fix-db.ps1 runs it anyway, last, so the documented order always holds.
+GRANT UPDATE (email) ON users TO :"app_user";

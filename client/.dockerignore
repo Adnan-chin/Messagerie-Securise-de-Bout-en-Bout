@@ -1,0 +1,8 @@
+node_modules
+dist
+test
+bench
+coverage
+*.md
+.env
+.env.*

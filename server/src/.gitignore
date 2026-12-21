@@ -1,0 +1,14 @@
+# Dependencies (reinstalled with npm ci from package-lock.json)
+node_modules/
+
+# Secrets: NEVER commit. Commit .env.example instead.
+.env
+.env.*
+!.env.example
+
+# Generated
+coverage/
+*.log
+
+# NOTE: package.json and package-lock.json MUST be committed:
+# without them "docker compose build" fails on a fresh clone.

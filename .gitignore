@@ -1,0 +1,26 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Dependencies and build artifacts
+**/node_modules/
+**/dist/
+**/coverage/
+*.log
+
+# OS / editor metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Certificats et clés privées : AUCUN ne doit jamais être dans git.
+# Caddy les garde dans des volumes Docker (caddy_data), pas dans le dépôt. Ce filtre
+# protège aussi contre un certificat copié ici à la main (par exemple root.crt / root.key).
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+certs/

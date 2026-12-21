@@ -1,0 +1,8 @@
+# Fichiers lus par des conteneurs Linux : toujours LF, même après un checkout Windows.
+# Avec CRLF, « sh » échoue (« $'\r': command not found ») et Caddy lit mal ses variables.
+caddy/*          text eol=lf
+*.sh             text eol=lf
+*.sql            text eol=lf
+.env             text eol=lf
+.env.*           text eol=lf
+docker-compose.yml text eol=lf

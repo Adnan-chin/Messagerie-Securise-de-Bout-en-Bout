@@ -1,0 +1,22 @@
+# Never copied into the image
+client
+node_modules
+npm-debug.log
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+.gitattributes
+Dockerfile
+docker-compose.yml
+# Not needed at runtime
+test
+coverage
+db/init
+db/*.sql
+db/*.txt
+*.md
+*.md
+test-client.js
+

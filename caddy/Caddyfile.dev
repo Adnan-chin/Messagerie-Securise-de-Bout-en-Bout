@@ -1,0 +1,40 @@
+# caddy/Caddyfile.dev  -  DÉVELOPPEMENT LOCAL  ( CADDY_MODE=dev, défaut )
+# -----------------------------------------------------------------------------
+# https://localhost  (et https://127.0.0.1)
+#
+# Les certificats sont émis AUTOMATIQUEMENT par l'autorité de certification
+# locale de Caddy (« Caddy Local Authority »), créée au premier démarrage et
+# conservée dans le volume Docker caddy_data. Rien à générer à la main.
+#
+# Ces certificats ne sont PAS publiquement fiables : tant que la CA racine
+# n'est pas installée dans le système, le navigateur affiche un avertissement.
+# Sous Windows, UNE fois :
+#     powershell -ExecutionPolicy Bypass -File .\scripts\trust-caddy-ca.ps1
+# (installer la CA « dans Docker » ne suffit pas : Windows et les navigateurs
+# ne lisent pas les certificats d'approbation des conteneurs).
+# -----------------------------------------------------------------------------
+# Blocs communs (en-têtes, routage) : définis AVANT leur utilisation.
+import common.caddy
+
+{
+	# Pas d'API d'administration : rien à exposer, rien à attaquer. (Les
+	# changements de configuration passent par un redémarrage du conteneur.)
+	admin off
+
+	# Deux ports seulement (80 et 443/TCP) : HTTP/3 (QUIC, UDP) désactivé.
+	servers {
+		protocols h1 h2
+	}
+
+	# CA locale pour tous les sites de ce fichier.
+	local_certs
+
+	# Caddy ne doit pas tenter d'installer sa CA dans le conteneur : cela ne
+	# servirait à rien (c'est Windows / le navigateur qui doit lui faire confiance).
+	skip_install_trust
+}
+
+localhost, 127.0.0.1 {
+	tls internal
+	import app_routes
+}

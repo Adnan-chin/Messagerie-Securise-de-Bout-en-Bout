@@ -1,0 +1,50 @@
+# caddy/Caddyfile.prod  -  PRODUCTION  ( CADDY_MODE=prod )
+# -----------------------------------------------------------------------------
+# https://<DOMAIN>  avec un certificat Let's Encrypt, obtenu et RENOUVELÉ
+# automatiquement par Caddy (protocole ACME ; renouvellement ~30 jours avant
+# l'expiration, sans redémarrage). Certificats et compte ACME : volume Docker
+# persistant caddy_data -> ne jamais faire « docker compose down -v » en
+# production (Let's Encrypt limite le nombre d'émissions par domaine).
+#
+# Prérequis :
+#   - DOMAIN : nom de domaine public dont l'enregistrement DNS (A/AAAA) pointe
+#     vers ce serveur ;
+#   - ports 80 et 443 (TCP) joignables depuis Internet (défi ACME + HTTPS) ;
+#   - ACME_EMAIL : adresse pour les avis d'expiration de Let's Encrypt.
+# Le conteneur refuse de démarrer, avec un message clair, si DOMAIN ou
+# ACME_EMAIL manquent (voir docker-compose.yml).
+#
+# Test sans épuiser les limites de Let's Encrypt (certificat NON approuvé par les
+# navigateurs, uniquement pour vérifier le processus) :
+#   ACME_CA=https://acme-staging-v02.api.letsencrypt.org/directory
+# -----------------------------------------------------------------------------
+# Blocs communs (en-têtes, routage) : définis AVANT leur utilisation.
+import common.caddy
+
+{
+	admin off
+
+	# Deux ports seulement (80 et 443/TCP) : HTTP/3 (QUIC, UDP) désactivé.
+	servers {
+		protocols h1 h2
+	}
+
+	email {$ACME_EMAIL}
+
+	# Let's Encrypt (production) par défaut ; surchargé par ACME_CA (compose).
+	acme_ca {$ACME_CA:https://acme-v02.api.letsencrypt.org/directory}
+}
+
+{$DOMAIN} {
+	# TLS 1.2 minimum (défaut de Caddy, rappelé ici) ; HTTP -> HTTPS automatique.
+	tls {
+		protocols tls1.2 tls1.3
+	}
+
+	# HSTS : le navigateur n'ira plus jamais en HTTP sur ce domaine (1 an).
+	# Pas de « includeSubDomains » ni de « preload » par défaut : à ajouter en
+	# connaissance de cause si tous vos sous-domaines sont en HTTPS.
+	header Strict-Transport-Security "max-age=31536000"
+
+	import app_routes
+}

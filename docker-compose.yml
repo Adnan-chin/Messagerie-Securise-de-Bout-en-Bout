@@ -1,0 +1,245 @@
+# docker-compose.yml : UN SEUL fichier pour conteneuriser tout le projet.
+# =============================================================================
+#   Conteneur     Service   Rôle
+#   ecc_db        db        PostgreSQL 16 (schéma + rôle applicatif au 1er démarrage)
+#   ecc_redis     redis     Redis 7 : ÉTAT PARTAGÉ entre les instances du serveur
+#                           (présence, routes de handshake, compteurs de débit).
+#                           Sans persistance : tout y est reconstructible.
+#   ecc_server    server    API Express + WebSocket (server/src) : instance 1
+#   ecc_server_2  server_2  la MÊME image : instance 2 (haute disponibilité)
+#   ecc_client    client    Caddy 2 : reverse proxy ET serveur du client React compilé.
+#                           Il répartit /auth /users /messages /ws entre les instances
+#                           (contrôle de santé actif : une instance arrêtée ou en panne
+#                           ne reçoit plus de trafic) et obtient / renouvelle TOUT SEUL
+#                           les certificats HTTPS :
+#                             CADDY_MODE=dev  (défaut) -> https://localhost, CA locale de Caddy
+#                             CADDY_MODE=prod          -> https://$DOMAIN, Let's Encrypt (ACME)
+#
+# Démarrage (aucun certificat à générer, aucun chmod) :
+#   cp .env.example .env        puis remplir .env (mots de passe, REDIS_PASSWORD, clés JWT, OTP_PEPPER)
+#   docker compose up -d --build
+#   -> https://localhost        (dev)
+#
+# Une seule instance du serveur (sans haute disponibilité) :
+#   docker compose up -d --build db redis server client
+#   (Caddy marque ecc_server_2 « indisponible » et envoie tout à ecc_server.)
+# Une 3e instance : copier le bloc « server_2 », changer container_name,
+#   INSTANCE_ID et le nom du service, puis ajouter « server_3:4040 » à UPSTREAMS (.env).
+#
+# Windows, UNE SEULE FOIS : faire approuver la CA locale de Caddy par le système
+#   powershell -ExecutionPolicy Bypass -File .\scripts\trust-caddy-ca.ps1
+#
+# Réinitialiser SEULEMENT la base (garde la CA locale / les certificats Let's Encrypt) :
+#   docker compose down
+#   docker volume rm messagerie-e2e_pgdata
+#   docker compose up -d --build
+# ATTENTION : « docker compose down -v » supprime AUSSI les volumes de Caddy
+#   (dev : nouvelle CA à réinstaller ; prod : certificats redemandés à Let's Encrypt,
+#   donc risque de dépasser ses limites de débit). Ne l'utilisez pas en production.
+#
+# Aucun Dockerfile séparé : les images sont décrites en ligne (dockerfile_inline,
+# Compose v2.17+).
+# =============================================================================
+name: messagerie-e2e
+
+# Définition commune des instances du serveur (ancre YAML réutilisée par server et server_2).
+x-server: &server
+  image: messagerie-e2e-server:local     # même image pour toutes les instances
+  restart: unless-stopped
+  build:
+    context: ./server/src        # le .dockerignore existant exclut .env, tests, node_modules
+    dockerfile_inline: |
+      FROM node:22-alpine
+      WORKDIR /usr/src/app
+      COPY package*.json ./
+      RUN npm ci --omit=dev && npm cache clean --force
+      COPY --chown=node:node . .
+      USER node
+      EXPOSE 4040
+      CMD ["node", "index.js"]
+  env_file: .env
+  environment: &server-env
+    PORT: "4040"
+    # Caddy est devant : le serveur lit l'IP réelle dans X-Forwarded-For (limites de débit).
+    # Caddy REMPLACE tout X-Forwarded-For envoyé par un client : il ne peut pas être falsifié.
+    TRUST_PROXY: "1"
+    # Le navigateur parle HTTPS à Caddy : le cookie de rafraîchissement est toujours « Secure »
+    # (jamais envoyé en clair), quel que soit NODE_ENV. Voir middleware/jwt.js.
+    COOKIE_SECURE: "1"
+    # État partagé entre les instances (présence, relais des handshakes, compteurs de débit).
+    # Le mot de passe ne doit contenir que des caractères sûrs dans une URL (lettres, chiffres, - _).
+    REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD manquant dans .env}@redis:6379
+    # Origines autorisées pour le WebSocket. Calculé ici : ignore toute valeur ALLOWED_ORIGINS
+    # d'un ancien .env (ex. http://localhost:5173).
+    #   - dev  : https://localhost et https://127.0.0.1 (avec le port si HTTPS_PORT est défini)
+    #   - prod : + https://<DOMAIN>
+    # WS_ORIGINS (liste exacte séparée par des virgules) remplace tout ce calcul, par exemple
+    # pour retirer localhost en production.
+    ALLOWED_ORIGINS: ${WS_ORIGINS:-https://localhost,https://127.0.0.1,https://localhost:${HTTPS_PORT:-443},https://127.0.0.1:${HTTPS_PORT:-443}${DOMAIN:+,https://${DOMAIN}}}
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4040/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    interval: 10s
+    timeout: 5s
+    retries: 5
+    start_period: 10s
+  networks: [backend]
+
+services:
+  db:
+    image: postgres:16
+    container_name: ecc_db
+    restart: unless-stopped
+    env_file: .env                 # transmet APP_DB_USER / APP_DB_PASSWORD à 02_app_role.sh
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+    # Pas de port publié : la base n'est joignable que par les instances du serveur.
+    # Pour psql depuis votre machine, décommentez :
+    # ports: ["127.0.0.1:5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Exécuté UNIQUEMENT quand pgdata est vide : 01_schema.sql puis 02_app_role.sh
+      - ./server/src/db/init/:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+
+  redis:
+    image: redis:7-alpine
+    container_name: ecc_redis
+    restart: unless-stopped
+    # Pas de persistance (--save "" --appendonly no) : présence, routes de handshake (120 s) et
+    # compteurs sont de l'état doux. Si Redis redémarre vide, chaque instance réenregistre ses
+    # sockets toute seule. Mot de passe obligatoire ; aucun port publié (réseau « backend »).
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD manquant dans .env}
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - noeviction
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [backend]
+
+  server:
+    <<: *server
+    container_name: ecc_server
+    environment:
+      <<: *server-env
+      INSTANCE_ID: ecc_server
+    # Pour déboguer l'API directement (ex. curl http://127.0.0.1:4040/health), décommentez :
+    # ports: ["127.0.0.1:4040:4040"]
+
+  server_2:
+    <<: *server
+    container_name: ecc_server_2
+    environment:
+      <<: *server-env
+      INSTANCE_ID: ecc_server_2
+    # ports: ["127.0.0.1:4041:4040"]
+
+  client:
+    container_name: ecc_client
+    restart: unless-stopped
+    build:
+      context: ./client            # client/.dockerignore exclut node_modules, dist, tests
+      dockerfile_inline: |
+        FROM node:22-alpine AS build
+        WORKDIR /app
+        COPY package*.json .npmrc ./
+        RUN npm ci
+        COPY . .
+        ARG VITE_DEMO_MODE=false
+        ARG VITE_PEER_ABSENCE_TIMEOUT_MS=
+        ENV VITE_DEMO_MODE=$$VITE_DEMO_MODE VITE_PEER_ABSENCE_TIMEOUT_MS=$$VITE_PEER_ABSENCE_TIMEOUT_MS
+        RUN npm run build
+
+        FROM caddy:2-alpine
+        COPY --from=build /app/dist /srv
+      args:
+        VITE_DEMO_MODE: ${VITE_DEMO_MODE:-false}      # true = panneau de démonstration
+        VITE_PEER_ABSENCE_TIMEOUT_MS: ${VITE_PEER_ABSENCE_TIMEOUT_MS:-}
+    # Variables explicites (PAS d'env_file) : le proxy n'a pas à connaître les mots de passe de la base.
+    environment:
+      CADDY_MODE: ${CADDY_MODE:-dev}
+      DOMAIN: ${DOMAIN:-}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      ACME_CA: ${ACME_CA:-https://acme-v02.api.letsencrypt.org/directory}
+      # Instances du serveur entre lesquelles Caddy répartit la charge (noms de services Compose).
+      UPSTREAMS: ${UPSTREAMS:-server:4040 server_2:4040}
+    # Vérifie la configuration AVANT de lancer Caddy, avec un message clair si la production
+    # est mal configurée (sinon Caddy échoue avec une erreur de syntaxe peu parlante).
+    command:
+      - sh
+      - -c
+      - |
+        case "$${CADDY_MODE}" in
+          dev) ;;
+          prod)
+            if [ -z "$${DOMAIN}" ] || [ -z "$${ACME_EMAIL}" ]; then
+              echo "ERREUR : CADDY_MODE=prod exige DOMAIN et ACME_EMAIL dans .env" >&2; exit 1
+            fi
+            if ! echo "$${DOMAIN}" | grep -Eq '^([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$$' \
+               || echo "$${DOMAIN}" | grep -Eiq '\.(local|localhost|internal|test|example|invalid)$$'; then
+              echo "ERREUR : DOMAIN=$${DOMAIN} n'est pas un nom de domaine public (Let's Encrypt refuse localhost, les IP et les noms .local/.internal)" >&2; exit 1
+            fi ;;
+          *) echo "ERREUR : CADDY_MODE doit valoir dev ou prod (reçu : $${CADDY_MODE})" >&2; exit 1 ;;
+        esac
+        exec caddy run --config "/etc/caddy/conf/Caddyfile.$${CADDY_MODE}" --adapter caddyfile
+    # ---- Ports publiés du client : EXACTEMENT DEUX, un pour HTTP et un pour HTTPS ----------
+    # Chaque ligne s'active ou se désactive seule (commentez-la / décommentez-la).
+    # BIND_ADDRESS=127.0.0.1 limite l'accès à cette machine (utile en dev). Production : 0.0.0.0.
+    # HTTP_PORT / HTTPS_PORT (dans .env) changent le port côté hôte ; le port interne reste 80 / 443.
+    ports:
+      # HTTP  : ne sert qu'à rediriger vers HTTPS. Le désactiver est possible ; en production,
+      #         Let's Encrypt réussit alors par TLS-ALPN sur le port HTTPS (le HTTP-01 n'est plus possible).
+      - "${BIND_ADDRESS:-0.0.0.0}:${HTTP_PORT:-80}:80"
+      # HTTPS : l'application elle-même (HTTP/1.1 et HTTP/2 sur TCP). HTTP/3 (QUIC, UDP) est
+      #         désactivé dans les Caddyfile : il demanderait un 3e port.
+      - "${BIND_ADDRESS:-0.0.0.0}:${HTTPS_PORT:-443}:443"
+    volumes:
+      # Configuration (aucun secret) : Caddyfile.dev, Caddyfile.prod, common.caddy. Lecture seule.
+      - ./caddy:/etc/caddy/conf:ro
+      # PERSISTANT : CA locale (dev), certificats et compte ACME Let's Encrypt (prod).
+      # À sauvegarder en production ; ne contient rien qui doive aller dans git.
+      - caddy_data:/data
+      - caddy_config:/config
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 443 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    # Une seule instance suffit pour démarrer ; la 2e est ajoutée au pool dès qu'elle est saine.
+    depends_on:
+      server:
+        condition: service_healthy
+    networks: [backend]
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:
+
+networks:
+  backend:

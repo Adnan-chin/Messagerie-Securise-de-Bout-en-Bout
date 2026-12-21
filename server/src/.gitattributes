@@ -1,0 +1,8 @@
+# Shell scripts run inside Linux containers: always LF, even on Windows.
+# With CRLF, sh fails with "$'\r': command not found".
+*.sh   text eol=lf
+*.sql  text eol=lf
+
+# .env files are read by Linux containers: LF only
+.env      text eol=lf
+.env.*    text eol=lf
